@@ -222,7 +222,7 @@ def _frd_time(header):
 
 
 def _is_binary_frd(path):
-    """Whether an FRD holds binary records: they have a zero byte (every node number does) or are declared."""
+    """Whether an FRD holds binary records: they have a zero byte (nearly every node number does) or are declared."""
 
     with path.open("rb") as handle:
         while chunk := handle.read(1 << 20):

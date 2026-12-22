@@ -208,7 +208,7 @@ IN=100`), is not refused. The list of refused keywords cannot be complete.
 An FRD summary has one row per result name (`results`: number of blocks, how many of
 them were decoded, first and last step, increment and time in file order);
 `entities` with `kind: "blocks"` pages every block. Decoded means that values were
-read. An FRD with binary records (`*NODE OUTPUT`) is reported as `binary` and nothing
+read. An FRD with binary records (`*NODE OUTPUT`, `*ELEMENT OUTPUT`) is reported as `binary` and nothing
 in it is listed. `step` is the `1PSTEP` step, else the step number of the
 `100C` record (`step_from`). A file whose decoded blocks come from more than one step,
 increment or time, or repeat a kind, has no node listing.
