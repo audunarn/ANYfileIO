@@ -289,7 +289,11 @@ class SatIndex:
         return SatFace(str(name_or_number), number, self.entity(surface_ref).kind, tuple(loops))
 
 
-def _embedded_sat(root: ET.Element) -> bytes:
+class GenieSatTooLargeError(GenieSatError):
+    """The embedded SAT inflates beyond the caller's limit."""
+
+
+def _embedded_sat(root: ET.Element, max_bytes: int | None = None) -> bytes:
     sequence = root.find("./model/structure_domain/geometry/sat_embedded_sequence")
     if sequence is None or sequence.get("encoding") != "base64" or sequence.get("compression") != "zip":
         raise GenieSatError("GeniE XML has no supported embedded SAT")
@@ -300,7 +304,16 @@ def _embedded_sat(root: ET.Element) -> bytes:
             names = zipped.namelist()
             if len(names) != 1 or not names[0].lower().endswith(".sat"):
                 raise GenieSatError("embedded SAT archive must contain one SAT file")
-            return zipped.read(names[0])
+            if max_bytes is None:
+                return zipped.read(names[0])
+            # Bounded read: the size in the archive header is not to be trusted.
+            with zipped.open(names[0]) as member:
+                data = member.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise GenieSatTooLargeError(f"the embedded SAT is larger than {max_bytes} bytes")
+            return data
+    except GenieSatTooLargeError:
+        raise
     except (ValueError, zipfile.BadZipFile) as error:
         raise GenieSatError(f"invalid embedded SAT: {error}") from error
 
@@ -591,7 +604,8 @@ def _parse_eccentricities(
     return ecc_start, ecc_end
 
 
-def read_genie_concept(path: str | Path, *, allow_unit_conversion: bool = False) -> GenieConceptDocument:
+def read_genie_concept(path: str | Path, *, allow_unit_conversion: bool = False,
+                       max_sat_bytes: int | None = None) -> GenieConceptDocument:
     """Read the GeniE concept export and verify every structural SAT reference."""
     root = ET.parse(path).getroot()
     if root.tag != "DNV_structure_concept_protocol":
@@ -606,7 +620,7 @@ def read_genie_concept(path: str | Path, *, allow_unit_conversion: bool = False)
         if unit_name not in _UNIT_SCALES_M:
             raise GenieSatError(f"unsupported GeniE model length unit {unit_name!r}")
         unit_scale_m = _UNIT_SCALES_M[unit_name]
-    raw_sat = _embedded_sat(root)
+    raw_sat = _embedded_sat(root, max_sat_bytes)
     sat = SatIndex(raw_sat)
     sat_unit_scale_m = _sat_header_unit_scale_m(raw_sat, unit_scale_m)
     domain = root.find("./model/structure_domain")

@@ -17,7 +17,7 @@ def session(tmp_path):
         return tmp_path / path
 
     def resolve_write(path, overwrite=False):
-        return tmp_path / path
+        raise AssertionError("the domain only reads")
 
     made = provider().open({"resolve_read": resolve_read, "resolve_write": resolve_write})
     yield made
@@ -28,7 +28,8 @@ def test_formats_lists_cad_availability(session):
     result = session.call("formats", {})
     assert result["cad_backend"] in ("missing", "incompatible", "broken", "duplicate", "ready")
     by_name = {item["format"]: item for item in result["formats"]}
-    assert "convert" in by_name["sesam-fem"]["here"] and by_name["step"]["here"] == []
+    assert by_name["sesam-fem"]["here"] == ["summary", "entities", "diagnostics"]
+    assert by_name["step"]["here"] == []
 
 
 def test_summary_matches_the_reader(session, tmp_path):
@@ -51,10 +52,9 @@ def test_entities_page_and_select(session):
     assert any(item["code"] == "FEM110" for item in warnings["items"])
 
 
-def test_convert_writes_a_readable_file(session, tmp_path):
-    result = session.call("convert", {"path": "shells.fem", "output_path": "copy.fem", "mode": "canonical"})
-    copy = read_sesam_fem_document(tmp_path / "copy.fem")
-    assert len(copy.nodes) == 4 and result["bytes_written"] == (tmp_path / "copy.fem").stat().st_size
+def test_the_domain_only_reads(session):
+    assert "convert" not in [item["name"] for item in provider().operations]
+    assert all(item["effect"] == "read" for item in provider().operations)
 
 
 def test_frd_result_nodes(session, tmp_path):
@@ -93,7 +93,7 @@ def test_external_xml_entity_is_not_read(session, tmp_path):
     ("summary", {"path": "part.step"}, "NOT_SUPPORTED"),
     ("summary", {"path": "notes.txt"}, "UNSUPPORTED_FORMAT"),
     ("summary", {"path": "empty.fem"}, "INVALID_FILE"),
-    ("convert", {"path": "shells.fem", "output_path": "copy.inp", "mode": "raw"}, "NOT_SUPPORTED"),
+    ("convert", {"path": "shells.fem", "output_path": "copy.fem", "mode": "raw"}, "UNKNOWN_OPERATION"),
 ])
 def test_refusals(session, tmp_path, name, arguments, code):
     for extra in ("part.step", "notes.txt", "empty.fem"):
@@ -108,3 +108,88 @@ def test_conforms():
     from anymcp.check import check_target
 
     assert check_target("files", "anyfileio.mcp_provider:provider") == []
+
+
+@pytest.mark.parametrize("deck", [
+    "*NODE, NSET=N,\nINPUT=nodes.inc\n",
+    "*NODE,\n NSET=N,\n\tinput = nodes.inc\n",
+    "*INCLUDE,\nINPUT=mesh.inp\n",
+])
+def test_input_on_a_continuation_line_is_refused(session, tmp_path, deck):
+    (tmp_path / "deck.inp").write_text(deck, encoding="ascii")
+    with pytest.raises(Exception) as caught:
+        session.call("summary", {"path": "deck.inp"})
+    assert caught.value.code == "EXTERNAL_DATA"
+
+
+def test_frd_results_of_two_datasets_are_not_merged(session, tmp_path):
+    dataset = " -4  DISP        4    1\n -5  D1\n -5  D2\n -5  D3\n -5  ALL\n -1{:10d} 1.0E+00 0.0E+00 0.0E+00\n -3\n"
+    (tmp_path / "r.frd").write_text(
+        "    2C\n -1         7 1.0E+00 2.0E+00 3.0E+00\n -1         8 1.0E+00 2.0E+00 3.0E+00\n -3\n"
+        + dataset.format(7) + dataset.format(8), encoding="ascii")
+    assert session.call("summary", {"path": "r.frd"})["result_datasets"] == {"displacement": 2}
+    with pytest.raises(Exception) as caught:
+        session.call("entities", {"path": "r.frd", "kind": "nodes"})
+    assert caught.value.code == "MULTIPLE_DATASETS"
+
+
+def test_a_replaced_file_of_the_same_size_and_time_is_read_again(session, tmp_path):
+    import os
+
+    path = tmp_path / "shells.fem"
+    before = path.stat()
+    first = session.call("entities", {"path": "shells.fem", "kind": "materials"})["items"][0]
+    assert first["elastic_modulus"] == 2.1e11
+    text = path.read_bytes()
+    changed = text.replace(b"2.100000D+11", b"2.200000D+11")
+    assert changed != text and len(changed) == len(text)
+    (tmp_path / "new.fem").write_bytes(changed)
+    os.utime(tmp_path / "new.fem", ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(tmp_path / "new.fem", path)
+    second = session.call("entities", {"path": "shells.fem", "kind": "materials"})["items"][0]
+    assert second["elastic_modulus"] == 2.2e11
+
+
+@pytest.mark.parametrize("name", ["big.fem", "big.sif", "big.inp", "big.frd", "big.dat", "big.xml", "big.sat",
+                                  "big.anygeometry.json"])
+def test_the_input_size_limit_holds_for_every_format(session, tmp_path, monkeypatch, name):
+    from anyfileio import mcp_provider
+
+    monkeypatch.setattr(mcp_provider, "_BYTE_LIMIT", 1000, raising=False)
+    (tmp_path / name).write_bytes(b" " * 1001)
+    with pytest.raises(Exception) as caught:
+        session.call("summary", {"path": name})
+    assert caught.value.code == "TOO_LARGE"
+
+
+@pytest.mark.parametrize("name", ["bomb.anygeometry.json.gz", "bomb.xml"])
+def test_the_input_size_limit_holds_after_inflating(session, tmp_path, monkeypatch, name):
+    import base64
+    import gzip
+    import io
+    import zipfile
+
+    from anyfileio import mcp_provider
+
+    monkeypatch.setattr(mcp_provider, "_BYTE_LIMIT", 1000, raising=False)
+    if name.endswith(".gz"):
+        content = gzip.compress(b" " * 100_000)
+    else:
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
+            zipped.writestr("model.sat", b" " * 100_000)
+        content = (b'<DNV_structure_concept_protocol><model><units><model_units length="m"/></units>'
+                   b'<structure_domain><geometry><sat_embedded_sequence encoding="base64" compression="zip">'
+                   b"<cdata_segment>" + base64.b64encode(archive.getvalue()) + b"</cdata_segment>"
+                   b"</sat_embedded_sequence></geometry></structure_domain></model></DNV_structure_concept_protocol>")
+    assert len(content) <= 1000
+    (tmp_path / name).write_bytes(content)
+    with pytest.raises(Exception) as caught:
+        session.call("summary", {"path": name})
+    assert caught.value.code == "TOO_LARGE"
+
+
+def test_sif_summary_reports_the_header_units(session, tmp_path):
+    (tmp_path / "shells.sif").write_bytes((tmp_path / "shells.fem").read_bytes())
+    fem = session.call("summary", {"path": "shells.fem"})
+    assert session.call("summary", {"path": "shells.sif"})["header_units"] == fem["header_units"]

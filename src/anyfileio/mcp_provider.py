@@ -1,9 +1,8 @@
 """MCP provider for ANYfileio structural files (domain ``files``).
 
 Exposes format discovery, a summary of one file, paged nodes, elements and
-property records, diagnostics, and canonical or raw rewriting of a SESAM ``.FEM``
-document. No reader used here follows references to other files; input decks
-that would need that are refused.
+property records and diagnostics. Nothing is written. No reader used here follows
+references to other files; input decks that would need that are refused.
 
 The module is transport-neutral data: it imports no MCP, host or LLM package.
 """
@@ -14,6 +13,7 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import asdict
 from math import isfinite
+import zlib
 
 __all__ = ["provider"]
 
@@ -23,7 +23,7 @@ _GEOMETRY = (".anygeometry.json", ".anygeometry.json.gz")
 _SUMMARY_SUFFIXES = (*_SESAM, ".inp", ".frd", ".dat", ".xml", ".sat", *_GEOMETRY)
 _KINDS = ("nodes", "elements", "materials", "sections", "boundaries", "loads", "structures")
 _INP_LINE_LIMIT = 200_000  # the deck reader counts no further than this
-_SAT_BYTE_LIMIT = 64 * 1024 * 1024
+_BYTE_LIMIT = 256 * 1024 * 1024  # of a file, and of what is inflated from it
 
 _PATH = {"type": "string", "description": "structural file, inside an allowed folder"}
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": 500, "description": "page size, default 50"}
@@ -54,23 +54,17 @@ _OPERATIONS = (
                 "severity": {"type": "string", "enum": ["error", "warning", "info"], "description": "filter"},
                 "limit": _LIMIT, "offset": _OFFSET},
                ["path"]),
-    _operation("convert", "Rewrite a valid SESAM .FEM file as another .FEM file", "write",
-               {"path": _PATH,
-                "output_path": {"type": "string", "description": "new .fem file, inside an allowed folder"},
-                "mode": {"type": "string", "enum": ["canonical", "raw"],
-                         "description": "canonical re-formats the records; raw keeps the source lines"},
-                "overwrite": {"type": "boolean", "description": "replace an existing output, default false"}},
-               ["path", "output_path", "mode"]),
 )
 
 _GUIDE = (
     "Inspect structural interchange files. files.formats lists what is readable. files.summary identifies "
     "a file and counts its contents; then files.entities pages nodes, elements and properties, and "
-    "files.diagnostics shows problems. Numbers are as written in the file: no unit conversion (SESAM "
-    "header units are returned; GeniE section dimensions are in metres). Reading is lenient: check "
-    "'valid' and the diagnostics before trusting counts. .inp decks give counts only; decks with "
-    "*INCLUDE or INPUT= are refused. CAD B-rep files (STEP, IGES, BREP) are not read here. "
-    "files.convert only rewrites SESAM .FEM."
+    "files.diagnostics shows problems. Nothing is written. SESAM, CalculiX and SAT numbers are as written "
+    "(SESAM header units are returned as header_units); GeniE XML lengths (positions, offsets, section "
+    "dimensions, thicknesses) are converted to metres, material values are as written. Reading is lenient: "
+    "check 'valid' and the diagnostics before trusting counts. .inp decks give counts only; decks with "
+    "*INCLUDE or INPUT= are refused. An FRD with several datasets of one kind (frames) has no node "
+    "listing. Files over 256 MiB are refused. CAD B-rep files (STEP, IGES, BREP) are not read here."
 )
 
 
@@ -158,26 +152,70 @@ def _diagnostic(item):
     return _plain(made)
 
 
+def _frd_datasets(path):
+    """How many ``-4`` datasets fill each result field; the reader merges them by node."""
+
+    from .calculix.frd import _dataset_kind
+
+    found = Counter()
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] == "-4" and _dataset_kind(fields[1]):
+                found[_dataset_kind(fields[1])] += 1
+    return dict(found)
+
+
+def _check_inflated(path):
+    """Refuse a gzip file that inflates beyond the size limit."""
+
+    import gzip
+
+    total = 0
+    try:
+        with gzip.open(path, "rb") as handle:
+            while block := handle.read(1 << 20):
+                total += len(block)
+                if total > _BYTE_LIMIT:
+                    raise Refusal("TOO_LARGE", f"the file inflates to more than {_BYTE_LIMIT} bytes")
+    except (OSError, EOFError, zlib.error) as error:
+        raise Refusal("INVALID_FILE", f"not a readable gzip file: {error}") from error
+
+
+def _keyword_lines(handle):
+    """``(line number, keyword line)`` of a deck, continuation lines joined."""
+
+    number = start = 0
+    text = ""
+    for number, line in enumerate(handle, start=1):
+        if number > _INP_LINE_LIMIT:
+            raise Refusal("TOO_LARGE", f"the deck has more than {_INP_LINE_LIMIT} lines; "
+                          "the deck reader would count only the first ones")
+        line = line.strip()
+        if line.startswith("**") or not (text or line.startswith("*")):
+            continue
+        start = start or number
+        text += line
+        if not text.endswith(","):  # a trailing comma continues the keyword line
+            yield start, text
+            start, text = 0, ""
+    if text:
+        yield start, text
+
+
 def _check_deck(path):
     """Refuse decks whose counts would leave something out."""
 
     with path.open("r", encoding="utf-8", errors="ignore") as handle:
-        for number, line in enumerate(handle, start=1):
-            if number > _INP_LINE_LIMIT:
-                raise Refusal("TOO_LARGE", f"the deck has more than {_INP_LINE_LIMIT} lines; "
-                              "the deck reader would count only the first ones")
-            text = line.strip().casefold()
-            if text.startswith("*") and not text.startswith("**"):
-                parameters = [part.replace(" ", "") for part in text.split(",")]
-                if parameters[0].replace(" ", "") == "*include" or any(
-                        part.startswith("input=") for part in parameters[1:]):
-                    raise Refusal("EXTERNAL_DATA", f"line {number} refers to another file, which is not read")
+        for number, line in _keyword_lines(handle):
+            parameters = ["".join(part.split()) for part in line.casefold().split(",")]
+            if parameters[0] == "*include" or any(part.startswith("input=") for part in parameters[1:]):
+                raise Refusal("EXTERNAL_DATA", f"line {number} refers to another file, which is not read")
 
 
 class _Session:
     def __init__(self, context):
         self._read = context["resolve_read"]
-        self._write = context["resolve_write"]
         self._cached = (None, None)
 
     def close(self):
@@ -206,13 +244,18 @@ class _Session:
         if suffix not in _SUMMARY_SUFFIXES:
             raise Refusal("UNSUPPORTED_FORMAT", f"unrecognized suffix {suffix!r}",
                           details={"supported": list(_SUMMARY_SUFFIXES)})
+        if target.is_file():
+            if target.stat().st_size > _BYTE_LIMIT:
+                raise Refusal("TOO_LARGE", f"the file is larger than {_BYTE_LIMIT} bytes")
+            if suffix.endswith(".gz"):
+                _check_inflated(target)
         return target, suffix
 
     def _parsed(self, target, suffix):
         """The parsed file; the last one is kept for paging while it is unchanged."""
 
         state = target.stat()
-        key = (str(target), state.st_mtime_ns, state.st_size)
+        key = (str(target), state.st_mtime_ns, state.st_ctime_ns, state.st_ino, state.st_size)
         if self._cached[0] != key:
             if suffix in _SESAM:
                 from .sesam.document import read_sesam_fem_document
@@ -232,10 +275,12 @@ class _Session:
     def _genie(target):
         from xml.etree.ElementTree import ParseError
 
-        from .genie_sat import GenieSatError, read_genie_concept
+        from .genie_sat import GenieSatError, GenieSatTooLargeError, read_genie_concept
 
         try:
-            return read_genie_concept(target, allow_unit_conversion=True)
+            return read_genie_concept(target, allow_unit_conversion=True, max_sat_bytes=_BYTE_LIMIT)
+        except GenieSatTooLargeError as error:
+            raise Refusal("TOO_LARGE", str(error)) from error
         except (GenieSatError, ParseError) as error:
             raise Refusal("INVALID_FILE", f"{type(error).__name__}: {error}") from error
 
@@ -250,7 +295,7 @@ class _Session:
             if suffixes[0] in _CAD:
                 offered = []
             elif item.name == "sesam-fem":
-                offered = ["summary", "entities", "diagnostics", "convert"]
+                offered = ["summary", "entities", "diagnostics"]
             elif item.name in ("sesam-sif", "calculix-frd"):
                 offered = ["summary", "entities", "diagnostics"]
             elif item.name == "calculix-dat":
@@ -289,6 +334,7 @@ class _Session:
             names = body.pop("load_case_names")
             body["load_cases"] = _capped(body["load_cases"])
             body["load_case_names"] = {str(key): names[key] for key in sorted(names)[:50]}
+            body["header_units"] = _plain(document.header.unit_values)
             return made | {"format": "sesam-sif"} | body | _diagnostics_overview(document.diagnostics)
         if suffix == ".inp":
             from .calculix.inp import summarize_deck
@@ -304,6 +350,8 @@ class _Session:
             body["warnings"] = _capped(body["warnings"], 20)
             for name in ("buckling_factors", "frequencies_hz"):
                 body[name] = _capped(body[name])
+            if suffix == ".frd":
+                body["result_datasets"] = _frd_datasets(target)
             return made | {"format": "calculix-" + suffix[1:]} | body
         if suffix == ".xml":
             document = self._parsed(target, suffix)
@@ -313,7 +361,7 @@ class _Session:
                 "structures": dict(Counter(item.kind for item in document.structures)),
                 "materials": len(document.materials),
                 "sections": len(document.sections),
-                "units_note": "materials as written; section dimensions and thicknesses in metres",
+                "units_note": "materials as written; lengths (section dimensions, thicknesses) in metres",
                 "thicknesses_m": _plain(dict(list(document.thicknesses.items())[:50])),
                 "thickness_count": len(document.thicknesses),
                 "sat_entities": len(document.sat.entities),
@@ -321,8 +369,6 @@ class _Session:
         if suffix == ".sat":
             from .genie_sat import GenieSatError, SatIndex
 
-            if made["bytes"] > _SAT_BYTE_LIMIT:
-                raise Refusal("TOO_LARGE", "the SAT file is larger than 64 MiB")
             try:
                 index = SatIndex(target.read_bytes())
             except GenieSatError as error:
@@ -382,6 +428,11 @@ class _Session:
         target, suffix = self._file(path)
         if suffix not in (*_SESAM, ".frd", ".xml"):
             raise Refusal("NOT_AVAILABLE", f"records of a {suffix} file cannot be listed")
+        if suffix == ".frd" and kind == "nodes":
+            datasets = _frd_datasets(target)
+            if max(datasets.values(), default=0) > 1:
+                raise Refusal("MULTIPLE_DATASETS", "the file holds several result datasets of one kind (frames); "
+                              "their node values would be merged", details={"datasets": datasets})
         records = self._records(self._parsed(target, suffix), suffix, kind)
         absent = []
         if ids is not None:
@@ -406,24 +457,6 @@ class _Session:
             raise Refusal("NOT_AVAILABLE", f"a {suffix} file has no diagnostics list; "
                           "its reader refuses what it cannot read")
         return {"total": len(items), "offset": offset, "items": items[offset:offset + limit]}
-
-    def _convert(self, path, output_path, mode, overwrite=False):
-        from pathlib import Path
-
-        from .sesam.document import read_sesam_fem_document
-        from .sesam.exporter import write_sesam_fem_document
-
-        source = self._read(path)
-        if source.suffix.casefold() != ".fem" or Path(output_path).suffix.casefold() != ".fem":
-            raise Refusal("NOT_SUPPORTED", "only a SESAM .fem file can be rewritten as another .fem file")
-        target = self._write(output_path, overwrite)
-        # The writer stages its output in this sibling and would replace it.
-        if target.with_name(target.name + ".tmp").exists():
-            raise Refusal("EXISTS", f"already exists: {output_path}.tmp")
-        document = read_sesam_fem_document(source, strict=True)
-        report = write_sesam_fem_document(document, target, mode=mode, overwrite=overwrite)
-        return {"saved": output_path, "mode": report.mode, "records_written": report.records_written,
-                "bytes_written": report.bytes_written}
 
 
 class _Provider:

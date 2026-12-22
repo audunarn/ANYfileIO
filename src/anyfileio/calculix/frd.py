@@ -21,17 +21,30 @@ from .results import CalculixParsedResults, _numbers
 __all__ = ["parse_frd"]
 
 
+def _dataset_kind(name: Optional[str]) -> Optional[str]:
+    """Which result field a ``-4`` dataset label fills, if any."""
+
+    label = (name or "").strip().upper()
+    if label.startswith("DISP"):
+        return "displacement"
+    if label.startswith("STRESS"):
+        return "stress"
+    if label in {"RF", "REACTION"} or label.startswith("FORC"):
+        return "reaction_force"
+    return None
+
+
 def _finalize_frd_dataset(
     parsed: CalculixParsedResults,
     name: Optional[str],
     values: Mapping[int, Tuple[float, ...]],
 ) -> None:
-    label = (name or "").strip().upper()
-    if label.startswith("DISP"):
+    kind = _dataset_kind(name)
+    if kind == "displacement":
         parsed.displacements.update({node: tuple(row[:3]) for node, row in values.items() if len(row) >= 3})
-    elif label.startswith("STRESS"):
+    elif kind == "stress":
         parsed.stresses.update({node: tuple(row[:6]) for node, row in values.items() if len(row) >= 6})
-    elif label in {"RF", "FORC", "FORCE", "REACTION"} or label.startswith("FORC"):
+    elif kind == "reaction_force":
         parsed.reaction_forces.update({node: tuple(row[:3]) for node, row in values.items() if len(row) >= 3})
 
 
