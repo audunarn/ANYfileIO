@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add the `files` domain for the `anymcp` MCP host (`anyfileio.mcp_provider`):
+  format discovery, file summaries, paged records, diagnostics and SESAM `.FEM`
+  rewriting. No new dependency.
+
 ## 0.3.4 - 2026-11-13
 
 - Add standalone SAT geometry import (`read_sat`) with an isolated local curved

@@ -182,6 +182,18 @@ checkouts are never injected into the inspector process.
 python run_gui.py model.FEM
 ```
 
+## Use from an LLM (MCP)
+
+The package registers the `files` domain for the `anymcp` host (entry point
+group `anymcp.providers`). It offers `formats`, `summary`, `entities` (paged
+nodes, elements, materials, sections, supports, loads, structures),
+`diagnostics`, and `convert` (SESAM `.FEM` to `.FEM`, needs `--allow-write`).
+
+Limits: numbers are as written in the file, with no unit conversion. `.inp`
+decks give counts only and are refused if they use `*INCLUDE` or `INPUT=`, or
+exceed 200 000 lines. `.sat` gives an entity index only. STEP, IGES and BREP
+files are refused; `formats` reports whether a CAD backend is installed.
+
 ## License
 
 Starting with version 0.3.0, the ANYfileio source code is licensed under the

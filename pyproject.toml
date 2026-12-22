@@ -54,6 +54,9 @@ Homepage = "https://github.com/audunarn/ANYfileIO"
 Repository = "https://github.com/audunarn/ANYfileIO"
 Issues = "https://github.com/audunarn/ANYfileIO/issues"
 
+[project.entry-points."anymcp.providers"]
+files = "anyfileio.mcp_provider:provider"
+
 [tool.setuptools]
 package-dir = { "" = "src" }
 
