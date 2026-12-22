@@ -209,3 +209,71 @@ def test_a_deck_summary_names_no_guessed_shape(tmp_path):
     (tmp_path / "cube.inp").write_text("*NODE\n" + corners + "*ELEMENT, TYPE=C3D8\n1, 1,2,4,3,\n5,6,8,7\n")
     made = provider().open({"resolve_read": lambda path: tmp_path / path}).call("summary", {"path": "cube.inp"})
     assert (made["node_count"], made["element_count"]) == (8, 1) and "kind" not in made
+
+
+def _frd(*blocks):
+    text = "    2C\n -1         7 1.0E+00 2.0E+00 3.0E+00\n -3\n"
+    for number, (name, increment, time, count) in enumerate(blocks, start=1):
+        text += (f"    1PSTEP{number:26d}{increment:12d}{1:12d}\n"
+                 f"  100CL  {100 + increment:3d}{time:12.9f}{1:12d}{'':20}{0:2d}{increment:5d}{'':10}{1:2d}\n"
+                 f" -4  {name:8s}{count:5d}    1\n" + "".join(f" -5  C{i}\n" for i in range(count))
+                 + f" -1{7:10d}" + " 1.0E+00" * count + "\n -3\n")
+    return text
+
+
+def test_frd_datasets_of_one_frame_share_a_node_row(session, tmp_path):
+    (tmp_path / "r.frd").write_text(_frd(("DISP", 1, 1.0, 3), ("STRESS", 1, 1.0, 6)), encoding="ascii")
+    row = session.call("entities", {"path": "r.frd", "kind": "nodes"})["items"][0]
+    assert "displacement" in row and "stress" in row
+    frames = session.call("summary", {"path": "r.frd"})["result_frames"]
+    assert frames == {"total": 1, "items": [
+        {"step": 1, "increment": 1, "value": 1.0, "datasets": {"displacement": 1, "stress": 1}}]}
+
+
+def test_frd_datasets_of_different_increments_are_not_joined(session, tmp_path):
+    (tmp_path / "r.frd").write_text(_frd(("DISP", 1, 0.5, 3), ("STRESS", 2, 1.0, 6)), encoding="ascii")
+    frames = session.call("summary", {"path": "r.frd"})["result_frames"]
+    assert [(item["increment"], item["value"]) for item in frames["items"]] == [(1, 0.5), (2, 1.0)]
+    with pytest.raises(Exception) as caught:
+        session.call("entities", {"path": "r.frd", "kind": "nodes"})
+    assert caught.value.code == "MULTIPLE_DATASETS"
+
+
+@pytest.mark.parametrize(("kind", "nodes"), [
+    ("T3D2", 2), ("T3D3", 3), ("B31", 2), ("B32R", 3), ("S3", 3), ("S4R", 4), ("S6", 6), ("S8R5", 8),
+    ("C3D4", 4), ("C3D6", 6), ("C3D8R", 8), ("C3D10M", 10), ("C3D15", 15), ("C3D20R", 20), ("CPS3", 3),
+    ("CPE4R", 4), ("CAX8", 8),
+])
+@pytest.mark.parametrize("header", ["*ELEMENT, TYPE={}", "*Element,\n type = {}"])
+def test_a_trailing_comma_after_a_complete_element_ends_it(session, tmp_path, header, kind, nodes):
+    connectivity = ",".join(str(i + 1) for i in range(nodes))
+    deck = header.format(kind) + f"\n1,{connectivity},\n2,{connectivity}\n"
+    split = header.format(kind) + f"\n1,{connectivity[:2]}\n{connectivity[2:]},\n2,{connectivity}\n"
+    for text in (deck, split):
+        (tmp_path / "deck.inp").write_text("*NODE\n1,0,0,0\n" + text, encoding="ascii")
+        assert session.call("summary", {"path": "deck.inp"})["element_count"] == 2, text
+
+
+def test_an_element_of_unknown_type_continues_after_a_trailing_comma(session, tmp_path):
+    (tmp_path / "deck.inp").write_text("*NODE\n1,0,0,0\n*ELEMENT, TYPE=U1\n1,1,2,\n3,4\n", encoding="ascii")
+    assert session.call("summary", {"path": "deck.inp"})["element_count"] == 1
+
+
+@pytest.mark.parametrize("line", [
+    "*NGEN", "*NCOPY, CHANGE NUMBER=10", "*NFILL", "*NMAP, TYPE=RECTANGULAR", "*ELGEN", "*ELCOPY", "*System",
+    "*PART, NAME=P", "*Instance, name=A", "*END INSTANCE", "*Assembly, name=A", "*PARAMETER",
+    "*NODE, SYSTEM=C", "*Node, nset=N, system = s", "*NODE,\n SYSTEM=C", "*IMPERFECTION, FILE=a",
+    "*SYMMETRIC MODEL GENERATION, REVOLVE", "*PARAMETER SHAPE VARIATION",
+])
+def test_a_deck_that_generates_or_moves_its_mesh_is_refused(session, tmp_path, line):
+    (tmp_path / "deck.inp").write_text(f"*NODE\n1,0,0,0\n{line}\n", encoding="ascii")
+    with pytest.raises(Exception) as caught:
+        session.call("summary", {"path": "deck.inp"})
+    assert caught.value.code == "GENERATED_MESH"
+
+
+def test_cartesian_nodes_and_sets_are_not_refused(session, tmp_path):
+    (tmp_path / "deck.inp").write_text(
+        "*NODE, SYSTEM=R\n1,0,0,0\n2,1,0,0\n*NSET, NSET=N, GENERATE\n1,2,1\n*TRANSFORM, NSET=N\n1,0,0,0,1,0\n",
+        encoding="ascii")
+    assert session.call("summary", {"path": "deck.inp"})["node_count"] == 2

@@ -195,8 +195,10 @@ offsets, section dimensions, thicknesses) are converted to metres; its material
 values are as written.
 
 Limits: `.inp` decks give counts only and are refused if they use `*INCLUDE` or
-`INPUT=`, or exceed 200 000 lines. An FRD file with several result datasets of one
-kind has no node listing. Input files, and what is inflated from them, are limited
+`INPUT=`, or exceed 200 000 lines. Decks that generate, copy, move or place nodes or
+elements (`*NGEN`, `*ELGEN`, `*SYSTEM`, `*PART`, `*PARAMETER`, `*NODE, SYSTEM=` other
+than `R`, and the like) are refused too. An FRD file whose result datasets come from
+more than one step, increment or time, or repeat a kind, has no node listing. Input files, and what is inflated from them, are limited
 to 256 MiB. `.sat` gives an entity index only. STEP, IGES and BREP files are
 refused; `formats` reports whether a CAD backend is installed.
 

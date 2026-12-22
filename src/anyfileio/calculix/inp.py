@@ -13,6 +13,7 @@ says nothing about agreement, and nothing here dresses it up as more.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -23,14 +24,38 @@ __all__ = ["classify_geometry", "read_nodes_and_element_count", "summarize_deck"
 # wanted.  Fixed rather than adaptive, so two runs summarize identically.
 DEFAULT_MAX_LINES = 200_000
 
+# Element types whose node count the name states. Variable-node types (C3D27,
+# C3D15V) and user elements are left out.
+_NODES_BY_TYPE = tuple((re.compile(pattern), nodes) for pattern, nodes in (
+    (r"C3D(4|5|6|8|10|15|20)[A-UW-Z]*", None),
+    (r"(?:CPS|CPE|CAX|M3D)(3|4|6|8|9)[A-UW-Z]*", None),
+    (r"S(3|4|6|8|9)(?:R5|RSW|RS|R|T)*", None),
+    (r"SC(6|8)R?T?", None),
+    (r"T[23]D([23])[A-Z]*", None),
+    (r"B[23]1[A-Z]*", 2), (r"B[23]2[A-Z]*", 3), (r"B[23]3H?", 2),
+))
+
+
+def _node_count(keyword_line: str) -> Optional[int]:
+    """Nodes per element for an ``*ELEMENT`` keyword line, if the TYPE says."""
+
+    for part in "".join(keyword_line.split()).upper().split(","):
+        name, _, value = part.partition("=")
+        if name == "TYPE":
+            for pattern, nodes in _NODES_BY_TYPE:
+                if match := pattern.fullmatch(value):
+                    return nodes or int(match.group(1))
+    return None
+
 
 def read_nodes_and_element_count(
     path: str | Path, max_lines: int = DEFAULT_MAX_LINES, *, strict: bool = False
 ) -> Tuple[np.ndarray, int]:
     """Read node coordinates and count elements in an input deck.
 
-    An element may use several lines; each but the last ends with a comma.  A
-    node line without three written coordinates is skipped, or raises
+    An element may use several lines; each but the last ends with a comma.  For
+    a TYPE whose node count is known, a comma after the last node does not
+    continue it.  A node line without three written coordinates is skipped, or raises
     ``ValueError`` with ``strict``.
 
     Returns an empty array and a zero count for an unreadable file rather than
@@ -42,7 +67,10 @@ def read_nodes_and_element_count(
     nodes: List[Tuple[float, float, float]] = []
     element_count = 0
     section: Optional[str] = None
-    continued = False  # the previous keyword or element line ended with a comma
+    continued = False  # the current element goes on with the next line
+    header: Optional[str] = None  # a keyword line that is still being joined
+    needed: Optional[int] = None  # nodes per element of the current block
+    have = 0
 
     try:
         with inp_path.open("r", encoding="utf-8", errors="ignore") as handle:
@@ -52,11 +80,9 @@ def read_nodes_and_element_count(
                 line = raw_line.strip()
                 if not line or line.startswith("**"):
                     continue
-                if continued and not line.startswith("*"):
-                    continued = line.endswith(",")
-                    continue
                 if line.startswith("*"):
-                    continued = line.endswith(",")
+                    header = line
+                    continued = False
                     keyword = line.split(",", 1)[0].strip().lower()
                     if keyword == "*node":
                         section = "node"
@@ -64,6 +90,12 @@ def read_nodes_and_element_count(
                         section = "element"
                     else:
                         section = None
+                elif header is not None:
+                    header += line
+                if header is not None:
+                    if not header.endswith(","):
+                        needed = _node_count(header)
+                        header = None
                     continue
 
                 if section == "node":
@@ -77,9 +109,13 @@ def read_nodes_and_element_count(
                             ) from None
                 elif section == "element":
                     parts = [part.strip() for part in line.split(",")]
-                    if len(parts) >= 2:
-                        element_count += 1
-                    continued = line.endswith(",")
+                    if continued:
+                        have += sum(map(bool, parts))
+                    else:
+                        if len(parts) >= 2:
+                            element_count += 1
+                        have = sum(map(bool, parts[1:]))
+                    continued = line.endswith(",") and (needed is None or have < needed)
     except OSError:
         return np.zeros((0, 3), dtype=float), 0
 

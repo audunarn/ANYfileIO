@@ -25,6 +25,14 @@ _KINDS = ("nodes", "elements", "materials", "sections", "boundaries", "loads", "
 _INP_LINE_LIMIT = 200_000  # the deck reader counts no further than this
 _BYTE_LIMIT = 256 * 1024 * 1024  # of a file, and of what is inflated from it
 
+# Deck keywords that create, copy, move or place nodes or elements, or give them
+# in another system (spaces removed, lower case).
+_GENERATING = frozenset({
+    "*ngen", "*ncopy", "*nfill", "*nmap", "*elgen", "*elcopy", "*system", "*parameter",
+    "*parametershapevariation", "*imperfection", "*symmetricmodelgeneration",
+    "*part", "*endpart", "*instance", "*endinstance", "*assembly", "*endassembly",
+})
+
 _PATH = {"type": "string", "description": "structural file, inside an allowed folder"}
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": 500, "description": "page size, default 50"}
 _OFFSET = {"type": "integer", "minimum": 0, "description": "first item of the page, default 0"}
@@ -63,8 +71,10 @@ _GUIDE = (
     "(SESAM header units are returned as header_units); GeniE XML lengths (positions, offsets, section "
     "dimensions, thicknesses) are converted to metres, material values are as written. Reading is lenient: "
     "check 'valid' and the diagnostics before trusting counts. .inp decks give counts only; decks with "
-    "*INCLUDE or INPUT= are refused. An FRD with several datasets of one kind (frames) has no node "
-    "listing. Files over 256 MiB are refused. CAD B-rep files (STEP, IGES, BREP) are not read here."
+    "*INCLUDE or INPUT= are refused, as are decks that generate, copy, move or place nodes or elements "
+    "(*NGEN, *ELGEN, *SYSTEM, *PART, *PARAMETER and the like). An FRD whose result datasets come from "
+    "more than one step, increment or time, or repeat a kind, has no node listing; files.summary lists "
+    "its result_frames. Files over 256 MiB are refused. CAD B-rep files (STEP, IGES, BREP) are not read here."
 )
 
 
@@ -153,17 +163,41 @@ def _diagnostic(item):
 
 
 def _frd_datasets(path):
-    """How many ``-4`` datasets fill each result field; the reader merges them by node."""
+    """``(datasets per result field, frames)``; the reader merges datasets by node.
+
+    A frame is one step, increment and time of the file (``1PSTEP`` and ``100C``).
+    """
 
     from .calculix.frd import _dataset_kind
 
-    found = Counter()
+    found, frames = Counter(), {}
+    step = increment = value = None
+    header = ""
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
             fields = line.split()
-            if len(fields) >= 2 and fields[0] == "-4" and _dataset_kind(fields[1]):
-                found[_dataset_kind(fields[1])] += 1
-    return dict(found)
+            if not fields:
+                continue
+            if fields[0].startswith("1PSTEP"):
+                # The first number counts datasets; the last two name the frame.
+                increment, step = (int(item) if item.isdigit() else None for item in [None, None, *fields[1:]][-2:]) \
+                    if len(fields) >= 3 else (None, None)
+            elif fields[0].startswith("100C"):
+                text = line.rstrip("\r\n")
+                header = text[6:24] + text[36:]  # all but the node count
+                try:
+                    value = float(text[12:24])
+                except ValueError:
+                    value = None
+            elif len(fields) >= 2 and fields[0] == "-4" and (kind := _dataset_kind(fields[1])):
+                found[kind] += 1
+                frame = frames.setdefault((step, increment, header), {
+                    "step": step, "increment": increment, "value": value, "datasets": Counter()})
+                frame["datasets"][kind] += 1
+            elif fields[0] == "-3":
+                step = increment = value = None
+                header = ""
+    return dict(found), [frame | {"datasets": dict(frame["datasets"])} for frame in frames.values()]
 
 
 def _check_inflated(path):
@@ -211,6 +245,14 @@ def _check_deck(path):
             parameters = ["".join(part.split()) for part in line.casefold().split(",")]
             if parameters[0] == "*include" or any(part.startswith("input=") for part in parameters[1:]):
                 raise Refusal("EXTERNAL_DATA", f"line {number} refers to another file, which is not read")
+            keyword = parameters[0]
+            if keyword == "*node" and any(part.startswith("s") and part.partition("=")[2] != "r"
+                                          for part in parameters[1:]):
+                keyword = "*node, system"
+            elif keyword not in _GENERATING:
+                continue
+            raise Refusal("GENERATED_MESH", f"line {number}: {keyword.upper()} creates, moves or places "
+                          "nodes or elements, so the written lines do not describe the mesh")
 
 
 class _Session:
@@ -356,7 +398,8 @@ class _Session:
             for name in ("buckling_factors", "frequencies_hz"):
                 body[name] = _capped(body[name])
             if suffix == ".frd":
-                body["result_datasets"] = _frd_datasets(target)
+                body["result_datasets"], frames = _frd_datasets(target)
+                body["result_frames"] = _capped(frames)
             return made | {"format": "calculix-" + suffix[1:]} | body
         if suffix == ".xml":
             document = self._parsed(target, suffix)
@@ -434,10 +477,11 @@ class _Session:
         if suffix not in (*_SESAM, ".frd", ".xml"):
             raise Refusal("NOT_AVAILABLE", f"records of a {suffix} file cannot be listed")
         if suffix == ".frd" and kind == "nodes":
-            datasets = _frd_datasets(target)
-            if max(datasets.values(), default=0) > 1:
-                raise Refusal("MULTIPLE_DATASETS", "the file holds several result datasets of one kind (frames); "
-                              "their node values would be merged", details={"datasets": datasets})
+            datasets, frames = _frd_datasets(target)
+            if len(frames) > 1 or max(datasets.values(), default=0) > 1:
+                raise Refusal("MULTIPLE_DATASETS", "the file holds result datasets of several frames, or several "
+                              "of one kind; their node values would be merged",
+                              details={"datasets": datasets, "frames": len(frames)})
         records = self._records(self._parsed(target, suffix), suffix, kind)
         absent = []
         if ids is not None:
