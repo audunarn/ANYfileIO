@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Changed result: `summarize_deck` and `read_nodes_and_element_count` count an element
+  written on several lines (as 20-node solids are) once; before, they counted each line.
+  A trailing comma continues an element only while it has fewer nodes than its TYPE
+  needs (for types whose node count the name states; for other types it always does).
+  Decks with one line per element and no trailing comma give the same counts as before.
+- Changed result: a shortened `TYPE` parameter (`TYP=`, `T=`) on `*ELEMENT` is now
+  understood, so a trailing comma after a complete element no longer joins the next one.
+- Add the `files` domain for the `anymcp` MCP host (`anyfileio.mcp_provider`):
+  format discovery, file summaries, paged records (FRD result blocks included) and
+  diagnostics. Read-only.
+  No new dependency.
+
 ## 0.3.4 - 2026-11-13
 
 - Add standalone SAT geometry import (`read_sat`) with an isolated local curved

@@ -441,3 +441,16 @@ def test_metadata_is_written_as_comments(tmp_path) -> None:
     text = (tmp_path / "meta.inp").read_text(encoding="utf-8")
     assert "** source: ANYfileio test" in text
     assert "** case: 7" in text
+
+
+def test_an_element_on_several_lines_is_one_element(tmp_path):
+    from anyfileio.calculix import read_nodes_and_element_count
+
+    deck = tmp_path / "solid.inp"
+    deck.write_text(
+        "*NODE\n1, 0, 0, 0\n2, 1, 0, 0\n*ELEMENT, TYPE=C3D20,\n ELSET=E\n"
+        "1, 1,2,3,4,5,6,7,8,9,10,\n11,12,13,14,15,16,17,18,19,20\n2, 1,2,3,4,5,6,7,8,9,10,\n** note\n11,12,13,14,15,16,17,18,19,20\n"
+        "*ELEMENT, TYPE=S4\n3, 1, 2, 3, 4\n4, 1, 2, 3, 4\n"
+    )
+    nodes, count = read_nodes_and_element_count(deck)
+    assert nodes.shape == (2, 3) and count == 4

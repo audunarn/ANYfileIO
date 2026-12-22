@@ -182,6 +182,40 @@ checkouts are never injected into the inspector process.
 python run_gui.py model.FEM
 ```
 
+## Use from an LLM (MCP)
+
+The package registers the `files` domain for the `anymcp` host (entry point
+group `anymcp.providers`). It offers `formats`, `summary`, `entities` (paged
+nodes, elements, materials, sections, supports, loads, structures) and
+`diagnostics`. All operations only read.
+
+Units: SESAM, CalculiX and SAT numbers are returned as written in the file (the
+SESAM header units are returned as `header_units`). GeniE XML lengths (positions,
+offsets, section dimensions, thicknesses) are converted to metres; its material
+values are as written.
+
+Limits: `.inp` decks give counts only: node count, element count and bounding box of
+what is written in that file, in the coordinates as written (`scope`). The deck's other
+keywords are listed as `other_keywords`, since some may add or move nodes. Decks are
+refused if they use `*INCLUDE`, `INPUT=`, `*RESTART, READ`, `*IMPORT` or `*POST OUTPUT`
+(mesh from elsewhere), or exceed 200 000 lines, or generate, copy, move or place nodes
+or elements (`*NGEN`, `*ELGEN`, `*SYSTEM`, `*PART`, `*PARAMETER`, `*REFINE MESH`,
+`*NODE, SYSTEM=` other than `R`, and the like). Shortened keyword names are recognised;
+shortened or spaced `*NODE`/`*ELEMENT` and a byte order mark are refused. A short form
+that also fits an ordinary keyword, or another parameter of the same keyword (`*STEP,
+IN=100`), is not refused. The list of refused keywords cannot be complete.
+
+An FRD summary has one row per result name (`results`: number of blocks, how many of
+them were decoded, first and last step, increment and time in file order);
+`entities` with `kind: "blocks"` pages every block. Decoded means that values were
+read. An FRD with binary records (`*NODE OUTPUT`, `*ELEMENT OUTPUT`) is reported as `binary` and nothing
+in it is listed. `step` is the `1PSTEP` step, else the step number of the
+`100C` record (`step_from`). A file whose decoded blocks come from more than one step,
+increment or time, or repeat a kind, has no node listing.
+CalculiX `FORC`/`RF` values are reported as `external_nodal_force`: they include applied
+loads. Input files, and what is inflated from them, are limited to 256 MiB. `.sat` gives an entity index only. STEP, IGES and BREP files are
+refused; `formats` reports whether a CAD backend is installed.
+
 ## License
 
 Starting with version 0.3.0, the ANYfileio source code is licensed under the
