@@ -431,14 +431,42 @@ def test_frd_steps_recorded_only_in_the_100c_header_are_reported(session, tmp_pa
     assert _blocks(session)[2]["step"] == temperature_step
 
 
-def test_frd_binary_blocks_are_not_called_decoded(session, tmp_path):
-    _write_frd(tmp_path, _result("DISP", 1, 1, 0.5, form=2), _result("DISP", 1, 2, 1.0, form=2))
-    row = _results(session)["DISP"]
-    assert (row["blocks"], row["decoded_blocks"]) == (2, 0)
-    # no -3 ends a binary block, so the next header follows the data on one line
-    assert [(item["increment"], item["time"], item["decoded"]) for item in _blocks(session)] == [
-        (1, 0.5, False), (2, 1.0, False)]
-    assert "displacement" not in session.call("entities", {"path": "r.frd", "kind": "nodes"})["items"][0]
+def _binary_block(name, step, rows, form=2):
+    """A result block whose rows are int32 node numbers and float32 values, with no line ends."""
+
+    import struct
+
+    head = _result(name, step, 1, 0.5, form=form).split(" -1")[0]
+    return head.encode() + b"".join(struct.pack("<i3f", node, *values) for node, values in rows)
+
+
+@pytest.mark.parametrize("blocks", [
+    # The first value ends in a line end followed by text; the next header is on the same line as data.
+    [("DISP", 1, [(1, (0.0, 0.0, 0.7549139261245728))]), ("DISP", 3, [(1, (1.0, 0.0, 0.0))])],
+    [("DISP", 1, [(1, (0.0, 0.0, 0.0))]), ("STRESS", 1, [])],
+    [("DISP", 1, [])],
+])
+@pytest.mark.parametrize("ascii_too", [False, True])
+def test_a_binary_frd_says_so_and_lists_nothing(session, tmp_path, blocks, ascii_too):
+    _write_frd(tmp_path, *([_result("DISP", 1, 1, 0.5)] if ascii_too else []))
+    with (tmp_path / "r.frd").open("ab") as stream:
+        for block in blocks:
+            stream.write(_binary_block(*block))
+    made = session.call("summary", {"path": "r.frd"})
+    assert made["binary"] is True and "ASCII" in made["note"]
+    assert not {"results", "displacement_nodes", "external_force_nodes", "warnings"} & set(made)
+    for name, arguments in (("entities", {"kind": "blocks"}), ("entities", {"kind": "nodes"}), ("diagnostics", {})):
+        with pytest.raises(Exception) as caught:
+            session.call(name, {"path": "r.frd", **arguments})
+        assert caught.value.code == "BINARY_FILE"
+
+
+def test_a_text_frd_with_a_foreign_letter_is_not_binary(session, tmp_path):
+    _write_frd(tmp_path, _result("DISP", 1, 1, 0.5))
+    file = tmp_path / "r.frd"
+    file.write_bytes("    1UUSER   Bj\u00f8rn 2\n".encode("latin-1") + file.read_bytes())
+    made = session.call("summary", {"path": "r.frd"})
+    assert "binary" not in made and made["results"]["total"] == 1
 
 
 def test_a_result_name_decoded_in_some_blocks_only(session, tmp_path):

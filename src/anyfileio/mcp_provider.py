@@ -110,10 +110,14 @@ _GUIDE = (
     "generate, move or place nodes or elements are refused. FRD: results has one row per result name "
     "(blocks, decoded_blocks = blocks whose values were read, first and last in file order); "
     "files.entities kind blocks pages every block. step is the 1PSTEP step, else the 100C step number "
-    "(step_from); time is the 100C value. Nodes are not listed if decoded blocks are of several frames "
+    "(step_from); time is the 100C value. Binary FRD files are recognised, not read. Nodes are not listed if decoded blocks are of several frames "
     "or repeat a kind. external_nodal_force includes applied loads. Limit 256 MiB. CAD B-rep files are "
     "not read."
 )
+
+
+_BINARY_NOTE = ("the FRD holds binary records, which are not read: no blocks, nodes or values are listed; "
+                "write the results as ASCII (*NODE FILE, *EL FILE)")
 
 
 class Refusal(Exception):
@@ -206,7 +210,7 @@ def _digits(text):
 
 
 def _frd_time(header):
-    """``(time, analysis type, step number, format)`` of a ``100C`` record, by its columns."""
+    """``(time, analysis type, step number)`` of a ``100C`` record, by its columns."""
 
     try:
         value = float(header[12:24].replace("D", "E"))
@@ -214,11 +218,22 @@ def _frd_time(header):
         value = None
     if value is not None and not isfinite(value):
         value = None
-    return value, _digits(header[56:58]), _digits(header[58:63]), _digits(header[73:75])
+    return value, _digits(header[56:58]), _digits(header[58:63])
+
+
+def _is_binary_frd(path):
+    """Whether an FRD holds binary records: they have a zero byte (every node number does) or are declared."""
+
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            if b"\0" in chunk:
+                return True
+        handle.seek(0)
+        return any(line.startswith(b"  100C") and line[73:75].strip() in (b"2", b"3") for line in handle)
 
 
 def _read_frd(path):
-    """The parsed file, with ``frd_blocks``: every result block, decoded or not.
+    """The parsed text file, with ``frd_blocks``: every result block, decoded or not.
 
     ``decoded`` means that the reader took values from the block. A block's
     ``frame`` is what it records of step, increment, time and analysis type.
@@ -228,11 +243,8 @@ def _read_frd(path):
 
     parsed, lines, used = frd._read_frd(path)
     blocks = []
-    step = increment = value = analysis = number = form = None
+    step = increment = value = analysis = number = None
     for line_number, line in enumerate(lines, start=1):
-        if "\x00" in line or "\ufffd" in line:
-            # No line end follows binary data, so the next header is on the same line.
-            line = line[max(0, line.rfind("    1PSTEP"), line.rfind("  100C")):]
         fields = line.split()
         if not fields:
             continue
@@ -240,7 +252,7 @@ def _read_frd(path):
             # The first number counts datasets; the last two name the frame.
             increment, step = map(_digits, fields[-2:]) if len(fields) >= 3 else (None, None)
         elif fields[0].startswith("100C"):
-            value, analysis, number, form = _frd_time(line)
+            value, analysis, number = _frd_time(line)
         elif fields[0].startswith("-4"):
             recorded = step if step is not None else number
             blocks.append({
@@ -250,13 +262,13 @@ def _read_frd(path):
                 "increment": increment,
                 "time": value,
                 "analysis_type": analysis,
-                "decoded": used[len(blocks)] > 0 and form not in (2, 3),
+                "decoded": used[len(blocks)] > 0,
                 # Without a decoded time a block is a frame of its own, never joined with another.
                 "frame": (step, increment, value, analysis, number) if value is not None else line_number,
             })
-            step = increment = value = analysis = number = form = None
+            step = increment = value = analysis = number = None
         elif fields[0] == "-3":
-            step = increment = value = analysis = number = form = None
+            step = increment = value = analysis = number = None
     parsed.frd_blocks = blocks
     return parsed
 
@@ -420,6 +432,9 @@ class _Session:
         state = target.stat()
         key = (str(target), state.st_mtime_ns, state.st_ctime_ns, state.st_ino, state.st_size)
         if self._cached[0] != key:
+            if suffix == ".frd" and _is_binary_frd(target):
+                # Raw numbers can look like any record, so nothing in the file can be trusted as text.
+                raise Refusal("BINARY_FILE", _BINARY_NOTE)
             if suffix in _SESAM:
                 from .sesam.document import read_sesam_fem_document
 
@@ -513,7 +528,12 @@ class _Session:
             return made | {"format": "calculix-inp", "scope": _DECK_SCOPE} | _plain(body) | {
                 "other_keywords": _capped(others, 100)}
         if suffix in (".frd", ".dat"):
-            body = self._parsed(target, suffix).summary()
+            try:
+                body = self._parsed(target, suffix).summary()
+            except Refusal as error:
+                if error.code != "BINARY_FILE":
+                    raise
+                return made | {"format": "calculix-frd", "binary": True, "note": _BINARY_NOTE}
             body.pop("source_files")
             body["warnings"] = _capped(body["warnings"], 20)
             for name in ("buckling_factors", "frequencies_hz"):
