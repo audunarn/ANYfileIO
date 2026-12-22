@@ -10,7 +10,8 @@
 - Changed result: a shortened `TYPE` parameter (`TYP=`, `T=`) on `*ELEMENT` is now
   understood, so a trailing comma after a complete element no longer joins the next one.
 - Add the `files` domain for the `anymcp` MCP host (`anyfileio.mcp_provider`):
-  format discovery, file summaries, paged records and diagnostics. Read-only.
+  format discovery, file summaries, paged records (FRD result blocks included) and
+  diagnostics. Read-only.
   No new dependency.
 
 ## 0.3.4 - 2026-11-13

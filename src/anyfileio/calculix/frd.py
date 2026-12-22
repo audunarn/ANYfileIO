@@ -38,14 +38,17 @@ def _finalize_frd_dataset(
     parsed: CalculixParsedResults,
     name: Optional[str],
     values: Mapping[int, Tuple[float, ...]],
-) -> None:
+) -> int:
+    """Put a dataset into ``parsed``; return how many node rows were used."""
+
     kind = _dataset_kind(name)
-    if kind == "displacement":
-        parsed.displacements.update({node: tuple(row[:3]) for node, row in values.items() if len(row) >= 3})
-    elif kind == "stress":
-        parsed.stresses.update({node: tuple(row[:6]) for node, row in values.items() if len(row) >= 6})
-    elif kind == "reaction_force":
-        parsed.reaction_forces.update({node: tuple(row[:3]) for node, row in values.items() if len(row) >= 3})
+    if kind is None:
+        return 0
+    table, size = {"displacement": (parsed.displacements, 3), "stress": (parsed.stresses, 6),
+                   "reaction_force": (parsed.reaction_forces, 3)}[kind]
+    rows = {node: tuple(row[:size]) for node, row in values.items() if len(row) >= size}
+    table.update(rows)
+    return len(rows)
 
 
 def parse_frd(path: Path | str) -> CalculixParsedResults:
@@ -56,7 +59,14 @@ def parse_frd(path: Path | str) -> CalculixParsedResults:
     signed fixed-width fields and Fortran ``D`` exponents.
     """
 
+    return _read_frd(path)[0]
+
+
+def _read_frd(path: Path | str) -> Tuple[CalculixParsedResults, List[str], List[int]]:
+    """``parse_frd``, the lines read, and the node rows used of each ``-4`` dataset."""
+
     source = Path(path)
+    used: List[int] = []
     parsed = CalculixParsedResults(source_files=[str(source)])
     lines = source.read_text(encoding="utf-8", errors="replace").splitlines()
     reading_coordinates = False
@@ -69,7 +79,9 @@ def parse_frd(path: Path | str) -> CalculixParsedResults:
 
     def finish_dataset() -> None:
         nonlocal dataset_name, dataset_components, dataset_header_components, dataset_values, pending_node, pending_values
-        _finalize_frd_dataset(parsed, dataset_name, dataset_values)
+        rows = _finalize_frd_dataset(parsed, dataset_name, dataset_values)
+        if dataset_name is not None:
+            used.append(rows)
         dataset_name = None
         dataset_components = 0
         dataset_header_components = 0
@@ -140,4 +152,4 @@ def parse_frd(path: Path | str) -> CalculixParsedResults:
     finish_dataset()
     if not parsed.has_results:
         parsed.warnings.append("No recognized result dataset was found in the FRD file")
-    return parsed
+    return parsed, lines, used

@@ -127,7 +127,7 @@ def test_frd_results_of_two_datasets_are_not_merged(session, tmp_path):
     (tmp_path / "r.frd").write_text(
         "    2C\n -1         7 1.0E+00 2.0E+00 3.0E+00\n -1         8 1.0E+00 2.0E+00 3.0E+00\n -3\n"
         + dataset.format(7) + dataset.format(8), encoding="ascii")
-    assert session.call("summary", {"path": "r.frd"})["result_datasets"] == {"displacement": 2}
+    assert _results(session)["DISP"]["decoded_blocks"] == 2
     with pytest.raises(Exception) as caught:
         session.call("entities", {"path": "r.frd", "kind": "nodes"})
     assert caught.value.code == "MULTIPLE_DATASETS"
@@ -225,15 +225,13 @@ def test_frd_datasets_of_one_frame_share_a_node_row(session, tmp_path):
     (tmp_path / "r.frd").write_text(_frd(("DISP", 1, 1.0, 3), ("STRESS", 1, 1.0, 6)), encoding="ascii")
     row = session.call("entities", {"path": "r.frd", "kind": "nodes"})["items"][0]
     assert "displacement" in row and "stress" in row
-    frames = session.call("summary", {"path": "r.frd"})["result_frames"]
-    assert frames == {"total": 1, "items": [
-        {"step": 1, "increment": 1, "value": 1.0, "datasets": {"displacement": 1, "stress": 1}}]}
+    assert [(item["name"], item["step"], item["increment"], item["time"], item["decoded"])
+            for item in _blocks(session)] == [("DISP", 1, 1, 1.0, True), ("STRESS", 1, 1, 1.0, True)]
 
 
 def test_frd_datasets_of_different_increments_are_not_joined(session, tmp_path):
     (tmp_path / "r.frd").write_text(_frd(("DISP", 1, 0.5, 3), ("STRESS", 2, 1.0, 6)), encoding="ascii")
-    frames = session.call("summary", {"path": "r.frd"})["result_frames"]
-    assert [(item["increment"], item["value"]) for item in frames["items"]] == [(1, 0.5), (2, 1.0)]
+    assert [(item["increment"], item["time"]) for item in _blocks(session)] == [(1, 0.5), (2, 1.0)]
     with pytest.raises(Exception) as caught:
         session.call("entities", {"path": "r.frd", "kind": "nodes"})
     assert caught.value.code == "MULTIPLE_DATASETS"
@@ -362,19 +360,17 @@ def test_frd_free_text_does_not_split_a_frame(session, tmp_path):
     (tmp_path / "r.frd").write_text(
         _FRD_NODES + _block("DISP", 1, 1.0, "Displacements", "U") + _block("STRESS", 1, 1.0, "Stresses", "S"),
         encoding="ascii")
-    assert session.call("summary", {"path": "r.frd"})["result_frames"]["total"] == 1
+    assert len({(item["step"], item["time"]) for item in _blocks(session)}) == 1
     assert session.call("entities", {"path": "r.frd", "kind": "nodes"})["total"] == 1
 
 
 def test_frd_summary_lists_blocks_the_node_reader_does_not_read(session, tmp_path):
     (tmp_path / "r.frd").write_text(_FRD_NODES + _block("DISP", 1, 1.0) + _block("NDTEMP", 2, 2.0),
                                     encoding="ascii")
-    made = session.call("summary", {"path": "r.frd"})
-    assert [(item["step"], item["value"], item["datasets"]) for item in made["result_frames"]["items"]] == [
-        (1, 1.0, {"displacement": 1}), (2, 2.0, {})]
-    assert [(item["name"], item["step"], item["read_as"]) for item in made["result_blocks"]["items"]] == [
-        ("DISP", 1, "displacement"), ("NDTEMP", 2, None)]
-    assert made["result_block_names"] == {"DISP": 1, "NDTEMP": 1}
+    assert [(item["name"], item["step"], item["decoded"]) for item in _blocks(session)] == [
+        ("DISP", 1, True), ("NDTEMP", 2, False)]
+    assert {name: (row["blocks"], row["decoded_blocks"]) for name, row in _results(session).items()} == {
+        "DISP": (1, 1), "NDTEMP": (1, 0)}
     assert "displacement" in session.call("entities", {"path": "r.frd", "kind": "nodes"})["items"][0]
 
 
@@ -384,5 +380,103 @@ def test_frd_forces_are_external_forces_not_reactions(session, tmp_path):
     assert row["external_nodal_force"] == [100.0, 0.0, 0.0] and "reaction_force" not in row
     made = session.call("summary", {"path": "r.frd"})
     assert made["external_force_nodes"] == 1 and "applied" in made["force_note"]
-    assert made["result_datasets"] == {"external_nodal_force": 1}
+    assert made["results"]["items"][0]["decoded_blocks"] == 1
     assert "reaction" not in str({key: value for key, value in made.items() if key != "force_note"})
+
+
+def _results(session):
+    return {row["name"]: row for row in session.call("summary", {"path": "r.frd"})["results"]["items"]}
+
+
+def _blocks(session):
+    items, total = [], 1
+    while len(items) < total:
+        page = session.call("entities", {"path": "r.frd", "kind": "blocks", "limit": 20, "offset": len(items)})
+        items, total = items + page["items"], page["total"]
+    return items
+
+
+def _result(name, step, increment=None, time=1.0, components=3, form=1):
+    """A result block; without ``increment`` only the 100C record names the step."""
+
+    head = "" if increment is None else f"    1PSTEP{1:26d}{increment:12d}{step:12d}\n"
+    data = (f" -1{7:10d}" + " 1.0E+00" * components + "\n -3\n" if form < 2
+            else "\x07\x00\x00\x00\x00\x00\x80?" * components)
+    return (head + f"  100CL  101{time:12.9f}{1:12d}{'':20}{0:2d}{step:5d}{'':10}{form:2d}\n"
+            f" -4  {name:8s}{components:5d}    1\n" + "".join(f" -5  C{i}\n" for i in range(components)) + data)
+
+
+def _write_frd(tmp_path, *blocks):
+    (tmp_path / "r.frd").write_bytes((_FRD_NODES + "".join(blocks)).encode("latin-1"))
+
+
+def test_every_frd_block_can_be_reached(session, tmp_path):
+    names = (("DISP", 3), ("STRESS", 6), ("NDTEMP", 1))
+    _write_frd(tmp_path, *[_result(name, 1, number, number / 17, count)
+                           for number in range(1, 18) for name, count in names])
+    blocks = _blocks(session)
+    assert len(blocks) == 51
+    assert (blocks[-1]["name"], blocks[-1]["increment"]) == ("NDTEMP", 17)
+    row = _results(session)["NDTEMP"]
+    assert (row["blocks"], row["decoded_blocks"], row["first"]["increment"], row["last"]["increment"]) == (17, 0, 1, 17)
+
+
+@pytest.mark.parametrize("temperature_step", [1, 2])
+def test_frd_steps_recorded_only_in_the_100c_header_are_reported(session, tmp_path, temperature_step):
+    _write_frd(tmp_path, _result("DISP", 1), _result("STRESS", 2, components=6),
+               _result("NDTEMP", temperature_step, components=1))
+    rows = _results(session)
+    assert [rows[name]["first"]["step"] for name in ("DISP", "STRESS", "NDTEMP")] == [1, 2, temperature_step]
+    assert rows["NDTEMP"]["last"]["step_from"] == "100C"
+    assert _blocks(session)[2]["step"] == temperature_step
+
+
+def test_frd_binary_blocks_are_not_called_decoded(session, tmp_path):
+    _write_frd(tmp_path, _result("DISP", 1, 1, 0.5, form=2), _result("DISP", 1, 2, 1.0, form=2))
+    row = _results(session)["DISP"]
+    assert (row["blocks"], row["decoded_blocks"]) == (2, 0)
+    # no -3 ends a binary block, so the next header follows the data on one line
+    assert [(item["increment"], item["time"], item["decoded"]) for item in _blocks(session)] == [
+        (1, 0.5, False), (2, 1.0, False)]
+    assert "displacement" not in session.call("entities", {"path": "r.frd", "kind": "nodes"})["items"][0]
+
+
+def test_a_result_name_decoded_in_some_blocks_only(session, tmp_path):
+    _write_frd(tmp_path, _result("DISP", 1, 1, 0.5), _result("DISP", 1, 2, 1.0, components=2))
+    row = _results(session)["DISP"]
+    assert (row["blocks"], row["decoded_blocks"]) == (2, 1)
+    assert [item["decoded"] for item in _blocks(session)] == [True, False]
+    # one decoded frame only: nothing is merged
+    assert "displacement" in session.call("entities", {"path": "r.frd", "kind": "nodes"})["items"][0]
+
+
+def test_blocks_are_listed_for_frd_files_only(session):
+    with pytest.raises(Exception) as caught:
+        session.call("entities", {"path": "shells.fem", "kind": "blocks"})
+    assert caught.value.code == "NOT_AVAILABLE"
+
+
+@pytest.mark.parametrize("line", [
+    # parameters that shorten like INPUT but are another parameter of their keyword
+    "*STEP, IN=100", "*STEP, I=100", "*STEP, INC=100", "*STEP, INCF=5", "*NSET, NSET=A, INTERNAL",
+    "*NSET, NSET=A, I=x", "*ELSET, ELSET=B, IN=x", "*AMPLITUDE, NAME=A, I=x",
+    # like READ and SYSTEM, on other keywords
+    "*RESTART, WRITE", "*RESTART, WRITE, FREQUENCY=1", "*SOLID SECTION, ELSET=B, MATERIAL=S",
+    "*STEP, SOLVER=ITERATIVE", "*NODE PRINT, NSET=A",
+    # keywords, in full or in a short form that an ordinary keyword also has
+    "*AMPLITUDE, NAME=A", "*A, NAME=A", "*ADAPTIVE MESH", "*ELASTIC", "*EL FILE", "*ELSET, ELSET=B",
+    "*ELEMENT OUTPUT", "*END STEP", "*END LOAD CASE", "*END", "*ENERGY PRINT", "*EQUATION", "*EXPANSION",
+    "*INITIAL CONDITIONS, TYPE=TEMPERATURE", "*INERTIA RELIEF", "*INCIDENT WAVE", "*INC", "*IM",
+    "*IMPEDANCE", "*NSET, NSET=A", "*NODE FILE", "*NODAL THICKNESS", "*NORMAL", "*NO COMPRESSION",
+    "*PARTICLE GENERATOR", "*PAR", "*PLASTIC", "*PRE-TENSION SECTION", "*P", "*RIGID BODY", "*RELEASE",
+    "*RESPONSE SPECTRUM", "*RE", "*RETAINED NODAL DOFS", "*STATIC", "*STEP", "*S", "*SY", "*SYMM",
+    "*SYMMETRIC RESULTS TRANSFER", "*SURFACE", "*SECTION PRINT", "*SUBMODEL",
+])
+def test_ordinary_keywords_and_parameters_are_not_refused(session, tmp_path, line):
+    assert _summary(session, tmp_path, f"{_MESH}{line}\n")["node_count"] == 2
+
+
+@pytest.mark.parametrize("line", ["*NODE, IN=nodes.txt", "*NODE, I=nodes.txt", "*ELEMENT, TYPE=T3D2, IN=e.txt",
+                                  "*ELASTIC, INP=e.txt", "*RESTART, R"])
+def test_a_unique_short_form_of_an_external_parameter_is_refused(session, tmp_path, line):
+    assert _code(session, tmp_path, f"{_MESH}{line}\n") == "EXTERNAL_DATA"

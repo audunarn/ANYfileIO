@@ -201,10 +201,16 @@ refused if they use `*INCLUDE`, `INPUT=`, `*RESTART, READ`, `*IMPORT` or `*POST 
 (mesh from elsewhere), or exceed 200 000 lines, or generate, copy, move or place nodes
 or elements (`*NGEN`, `*ELGEN`, `*SYSTEM`, `*PART`, `*PARAMETER`, `*REFINE MESH`,
 `*NODE, SYSTEM=` other than `R`, and the like). Shortened keyword names are recognised;
-shortened or spaced `*NODE`/`*ELEMENT` and a byte order mark are refused. The list of
-refused keywords cannot be complete. An FRD summary lists every result block
-(`result_blocks`, `read_as: null` for those not decoded); a file whose decoded datasets
-come from more than one step, increment or time, or repeat a kind, has no node listing.
+shortened or spaced `*NODE`/`*ELEMENT` and a byte order mark are refused. A short form
+that also fits an ordinary keyword, or another parameter of the same keyword (`*STEP,
+IN=100`), is not refused. The list of refused keywords cannot be complete.
+
+An FRD summary has one row per result name (`results`: number of blocks, how many of
+them were decoded, first and last step, increment and time in file order);
+`entities` with `kind: "blocks"` pages every block. Decoded means that values were
+read; binary blocks are not. `step` is the `1PSTEP` step, else the step number of the
+`100C` record (`step_from`). A file whose decoded blocks come from more than one step,
+increment or time, or repeat a kind, has no node listing.
 CalculiX `FORC`/`RF` values are reported as `external_nodal_force`: they include applied
 loads. Input files, and what is inflated from them, are limited to 256 MiB. `.sat` gives an entity index only. STEP, IGES and BREP files are
 refused; `formats` reports whether a CAD backend is installed.
