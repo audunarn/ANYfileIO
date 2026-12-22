@@ -337,10 +337,15 @@ class _Session:
             body["header_units"] = _plain(document.header.unit_values)
             return made | {"format": "sesam-sif"} | body | _diagnostics_overview(document.diagnostics)
         if suffix == ".inp":
-            from .calculix.inp import summarize_deck
+            from .calculix.inp import read_nodes_and_element_count, summarize_deck
 
             _check_deck(target)
+            try:
+                read_nodes_and_element_count(target, strict=True)
+            except ValueError as error:
+                raise Refusal("UNREADABLE_NODES", str(error)) from None
             body = summarize_deck(target)
+            del body["kind"]  # a guess from the node positions; a cube counts as a cylinder
             if not body["node_count"]:
                 body["bbox_min"] = body["bbox_max"] = None
             return made | {"format": "calculix-inp"} | _plain(body)

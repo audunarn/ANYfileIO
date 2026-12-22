@@ -25,9 +25,13 @@ DEFAULT_MAX_LINES = 200_000
 
 
 def read_nodes_and_element_count(
-    path: str | Path, max_lines: int = DEFAULT_MAX_LINES
+    path: str | Path, max_lines: int = DEFAULT_MAX_LINES, *, strict: bool = False
 ) -> Tuple[np.ndarray, int]:
     """Read node coordinates and count elements in an input deck.
+
+    An element may use several lines; each but the last ends with a comma.  A
+    node line without three written coordinates is skipped, or raises
+    ``ValueError`` with ``strict``.
 
     Returns an empty array and a zero count for an unreadable file rather than
     raising: summarizing a directory of decks should report the bad one, not stop
@@ -38,6 +42,7 @@ def read_nodes_and_element_count(
     nodes: List[Tuple[float, float, float]] = []
     element_count = 0
     section: Optional[str] = None
+    continued = False  # the previous keyword or element line ended with a comma
 
     try:
         with inp_path.open("r", encoding="utf-8", errors="ignore") as handle:
@@ -47,7 +52,11 @@ def read_nodes_and_element_count(
                 line = raw_line.strip()
                 if not line or line.startswith("**"):
                     continue
+                if continued and not line.startswith("*"):
+                    continued = line.endswith(",")
+                    continue
                 if line.startswith("*"):
+                    continued = line.endswith(",")
                     keyword = line.split(",", 1)[0].strip().lower()
                     if keyword == "*node":
                         section = "node"
@@ -59,16 +68,18 @@ def read_nodes_and_element_count(
 
                 if section == "node":
                     parts = [part.strip() for part in line.split(",")]
-                    if len(parts) < 4:
-                        continue
                     try:
                         nodes.append((float(parts[1]), float(parts[2]), float(parts[3])))
-                    except ValueError:
-                        continue
+                    except (IndexError, ValueError):
+                        if strict:
+                            raise ValueError(
+                                f"line {line_number}: a node needs three written coordinates"
+                            ) from None
                 elif section == "element":
                     parts = [part.strip() for part in line.split(",")]
                     if len(parts) >= 2:
                         element_count += 1
+                    continued = line.endswith(",")
     except OSError:
         return np.zeros((0, 3), dtype=float), 0
 

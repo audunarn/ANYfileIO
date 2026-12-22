@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from anyfileio import read_sesam_fem_document
-from anyfileio.mcp_provider import provider
+from anyfileio.mcp_provider import provider, Refusal
 from test_sesam import _mixed_shell_fem
 
 
@@ -193,3 +193,19 @@ def test_sif_summary_reports_the_header_units(session, tmp_path):
     (tmp_path / "shells.sif").write_bytes((tmp_path / "shells.fem").read_bytes())
     fem = session.call("summary", {"path": "shells.fem"})
     assert session.call("summary", {"path": "shells.sif"})["header_units"] == fem["header_units"]
+
+
+@pytest.mark.parametrize("line", ["2, 1.0, 2.0", "2, 1.0, x, 0.0", "2, 1.0, , 0.0"])
+def test_a_deck_with_node_lines_the_reader_skips_is_refused(tmp_path, line):
+    (tmp_path / "plane.inp").write_text(f"*NODE\n1, 0, 0, 0\n{line}\n")
+    session = provider().open({"resolve_read": lambda path: tmp_path / path})
+    with pytest.raises(Refusal) as caught:
+        session.call("summary", {"path": "plane.inp"})
+    assert caught.value.code == "UNREADABLE_NODES"
+
+
+def test_a_deck_summary_names_no_guessed_shape(tmp_path):
+    corners = "".join(f"{i + 1}, {i & 1}, {i >> 1 & 1}, {i >> 2}\n" for i in range(8))
+    (tmp_path / "cube.inp").write_text("*NODE\n" + corners + "*ELEMENT, TYPE=C3D8\n1, 1,2,4,3,\n5,6,8,7\n")
+    made = provider().open({"resolve_read": lambda path: tmp_path / path}).call("summary", {"path": "cube.inp"})
+    assert (made["node_count"], made["element_count"]) == (8, 1) and "kind" not in made

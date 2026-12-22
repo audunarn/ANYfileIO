@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Changed result: `summarize_deck` and `read_nodes_and_element_count` count an element
+  written on several lines (as 20-node solids are) once; before, they counted each line.
+  Decks with one line per element give the same counts as before.
 - Add the `files` domain for the `anymcp` MCP host (`anyfileio.mcp_provider`):
   format discovery, file summaries, paged records, diagnostics and SESAM `.FEM`
   rewriting. No new dependency.
