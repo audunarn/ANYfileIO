@@ -277,3 +277,112 @@ def test_cartesian_nodes_and_sets_are_not_refused(session, tmp_path):
         "*NODE, SYSTEM=R\n1,0,0,0\n2,1,0,0\n*NSET, NSET=N, GENERATE\n1,2,1\n*TRANSFORM, NSET=N\n1,0,0,0,1,0\n",
         encoding="ascii")
     assert session.call("summary", {"path": "deck.inp"})["node_count"] == 2
+
+
+_MESH = "*NODE\n1,0,0,0\n2,1,0,0\n*ELEMENT, TYPE=T3D2\n1,1,2\n"
+
+
+def _summary(session, tmp_path, deck, encoding="ascii"):
+    (tmp_path / "deck.inp").write_text(deck, encoding=encoding)
+    return session.call("summary", {"path": "deck.inp"})
+
+
+def _code(session, tmp_path, deck, encoding="ascii"):
+    with pytest.raises(Exception) as caught:
+        _summary(session, tmp_path, deck, encoding)
+    return caught.value.code
+
+
+@pytest.mark.parametrize(("line", "code"), [
+    ("*RESTART, READ", "EXTERNAL_DATA"), ("*Restart, read, step=2", "EXTERNAL_DATA"),
+    ("*RESTART, WRITE, READ", "EXTERNAL_DATA"),
+    ("*IMPORT, UPDATE=YES, STATE=YES", "EXTERNAL_DATA"), ("*IMPORT NSET", "EXTERNAL_DATA"),
+    ("*IMPORT ELSET", "EXTERNAL_DATA"), ("*POST OUTPUT, STEP=1", "EXTERNAL_DATA"),
+    ("*REFINE MESH, LIMIT=0.1", "GENERATED_MESH"),
+])
+def test_a_deck_whose_mesh_comes_from_elsewhere_is_refused(session, tmp_path, line, code):
+    assert _code(session, tmp_path, f"{line}\n*STEP\n*STATIC\n*END STEP\n") == code
+
+
+@pytest.mark.parametrize(("line", "code"), [
+    ("*SYSTE", "GENERATED_MESH"), ("*Ngen", "GENERATED_MESH"), ("*ELCOP", "GENERATED_MESH"),
+    ("*INSTAN, NAME=A", "GENERATED_MESH"), ("*ASSEMB, NAME=A", "GENERATED_MESH"),
+    ("*INCLU, INP=mesh.inp", "EXTERNAL_DATA"), ("*INCLU", "EXTERNAL_DATA"),
+    ("*MATERIAL, NAME=A,\n*NGEN", "GENERATED_MESH"),
+    ("*RESTAR, REA", "EXTERNAL_DATA"), ("*IMPOR", "EXTERNAL_DATA"),
+    ("*NSET, NSET=A, INPU=ids.txt", "EXTERNAL_DATA"),
+    ("*NSET, NSET=A, INPUT=", "EXTERNAL_DATA"),
+    ("*NOD\n3,0,0,0", "ABBREVIATED_KEYWORD"), ("*ELEM, TYPE=T3D2\n2,1,2", "ABBREVIATED_KEYWORD"),
+    ("* NODE\n3,0,0,0", "ABBREVIATED_KEYWORD"),
+])
+def test_shortened_keywords_are_not_overlooked(session, tmp_path, line, code):
+    assert _code(session, tmp_path, f"{_MESH}{line}\n") == code
+
+
+def test_a_deck_with_a_byte_order_mark_is_not_reported_empty(session, tmp_path):
+    assert _code(session, tmp_path, _MESH, encoding="utf-8-sig") == "INVALID_FILE"
+
+
+@pytest.mark.parametrize("name", ["TYP", "Ty", "T"])
+def test_a_shortened_type_parameter_is_understood(session, tmp_path, name):
+    deck = f"*NODE\n1,0,0,0\n2,1,0,0\n*ELEMENT, {name}=T3D2\n1,1,2,\n2,2,3\n"
+    assert _summary(session, tmp_path, deck)["element_count"] == 2
+
+
+def test_ordinary_keywords_stay_accepted(session, tmp_path):
+    deck = (_MESH + "*NSET, NSET=A\n1\n*ELSET, ELSET=B\n1\n*RESTART, WRITE, FREQUENCY=1\n*STEP\n*STATIC\n"
+            "*NODE FILE\nU\n*NODE PRINT, NSET=A\nRF\n*EL FILE\nS\n*NODE OUTPUT\nU\n*END STEP\n")
+    made = _summary(session, tmp_path, deck)
+    assert (made["node_count"], made["element_count"]) == (2, 1)
+
+
+def test_a_deck_summary_says_what_it_counts(session, tmp_path):
+    made = _summary(session, tmp_path, _MESH + "*TIE, NAME=A\nS1,S2\n*STEP\n*tie, name=B\nS3,S4\n*END STEP\n")
+    assert "written" in made["scope"]
+    assert made["other_keywords"] == {"total": 3, "items": ["*TIE", "*STEP", "*END STEP"]}
+
+
+def test_a_deck_with_thousands_of_keywords_gives_a_bounded_reply(session, tmp_path):
+    import json
+
+    made = _summary(session, tmp_path, _MESH + "".join(f"*K{i:05d}{'X' * 200}\n" for i in range(5000)))
+    assert made["other_keywords"]["total"] == 5000 and len(json.dumps(made)) < 20000
+
+
+def _block(name, step, time, text="", analys=""):
+    return (f"    1PSTEP{1:26d}{1:12d}{step:12d}\n"
+            f"  100CL  101{time:12.9f}{1:12d}{text:20}{0:2d}{1:5d}{analys:10}{1:2d}\n"
+            f" -4  {name:8s}    3    1\n -5  C1\n -5  C2\n -5  C3\n -1{7:10d} 1.0E+02 0.0E+00 0.0E+00\n -3\n")
+
+
+_FRD_NODES = "    2C\n -1         7 1.0E+00 2.0E+00 3.0E+00\n -3\n"
+
+
+def test_frd_free_text_does_not_split_a_frame(session, tmp_path):
+    (tmp_path / "r.frd").write_text(
+        _FRD_NODES + _block("DISP", 1, 1.0, "Displacements", "U") + _block("STRESS", 1, 1.0, "Stresses", "S"),
+        encoding="ascii")
+    assert session.call("summary", {"path": "r.frd"})["result_frames"]["total"] == 1
+    assert session.call("entities", {"path": "r.frd", "kind": "nodes"})["total"] == 1
+
+
+def test_frd_summary_lists_blocks_the_node_reader_does_not_read(session, tmp_path):
+    (tmp_path / "r.frd").write_text(_FRD_NODES + _block("DISP", 1, 1.0) + _block("NDTEMP", 2, 2.0),
+                                    encoding="ascii")
+    made = session.call("summary", {"path": "r.frd"})
+    assert [(item["step"], item["value"], item["datasets"]) for item in made["result_frames"]["items"]] == [
+        (1, 1.0, {"displacement": 1}), (2, 2.0, {})]
+    assert [(item["name"], item["step"], item["read_as"]) for item in made["result_blocks"]["items"]] == [
+        ("DISP", 1, "displacement"), ("NDTEMP", 2, None)]
+    assert made["result_block_names"] == {"DISP": 1, "NDTEMP": 1}
+    assert "displacement" in session.call("entities", {"path": "r.frd", "kind": "nodes"})["items"][0]
+
+
+def test_frd_forces_are_external_forces_not_reactions(session, tmp_path):
+    (tmp_path / "r.frd").write_text(_FRD_NODES + _block("FORC", 1, 1.0), encoding="ascii")
+    row = session.call("entities", {"path": "r.frd", "kind": "nodes"})["items"][0]
+    assert row["external_nodal_force"] == [100.0, 0.0, 0.0] and "reaction_force" not in row
+    made = session.call("summary", {"path": "r.frd"})
+    assert made["external_force_nodes"] == 1 and "applied" in made["force_note"]
+    assert made["result_datasets"] == {"external_nodal_force": 1}
+    assert "reaction" not in str({key: value for key, value in made.items() if key != "force_note"})

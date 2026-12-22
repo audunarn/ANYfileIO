@@ -36,12 +36,22 @@ _NODES_BY_TYPE = tuple((re.compile(pattern), nodes) for pattern, nodes in (
 ))
 
 
+def _abbreviates(written: str, full: str) -> bool:
+    """Whether ``written`` is the keyword or parameter name ``full``, or a shortening.
+
+    Abaqus accepts a name shortened as long as it stays unique.  Both arguments
+    are in one case and without spaces.
+    """
+
+    return bool(written) and full.startswith(written)
+
+
 def _node_count(keyword_line: str) -> Optional[int]:
     """Nodes per element for an ``*ELEMENT`` keyword line, if the TYPE says."""
 
     for part in "".join(keyword_line.split()).upper().split(","):
         name, _, value = part.partition("=")
-        if name == "TYPE":
+        if _abbreviates(name, "TYPE"):
             for pattern, nodes in _NODES_BY_TYPE:
                 if match := pattern.fullmatch(value):
                     return nodes or int(match.group(1))

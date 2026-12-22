@@ -25,13 +25,20 @@ _KINDS = ("nodes", "elements", "materials", "sections", "boundaries", "loads", "
 _INP_LINE_LIMIT = 200_000  # the deck reader counts no further than this
 _BYTE_LIMIT = 256 * 1024 * 1024  # of a file, and of what is inflated from it
 
-# Deck keywords that create, copy, move or place nodes or elements, or give them
-# in another system (spaces removed, lower case).
-_GENERATING = frozenset({
-    "*ngen", "*ncopy", "*nfill", "*nmap", "*elgen", "*elcopy", "*system", "*parameter",
-    "*parametershapevariation", "*imperfection", "*symmetricmodelgeneration",
-    "*part", "*endpart", "*instance", "*endinstance", "*assembly", "*endassembly",
-})
+# Deck keywords (spaces removed, lower case, no asterisk) that create, copy, move
+# or place nodes or elements, or give them in another system.
+_GENERATING = (
+    "ngen", "ncopy", "nfill", "nmap", "elgen", "elcopy", "system", "parameter",
+    "parametershapevariation", "imperfection", "symmetricmodelgeneration", "refinemesh",
+    "part", "endpart", "instance", "endinstance", "assembly", "endassembly",
+)
+# Keywords that take the mesh, or a part of it, from another file or analysis.
+_EXTERNAL = ("include", "import", "importnset", "importelset", "importcontrols", "postoutput")
+_DECK_SCOPE = ("node_count, element_count and the bounding box are of the *NODE and *ELEMENT lines "
+               "written in this file, in the coordinates as written; other_keywords may add, move "
+               "or remove nodes and elements in the analysis")
+_FORCE_NOTE = "CalculiX FORC/RF are external nodal forces: applied loads are included, not only support reactions"
+_FRD_LABELS = {"reaction_force": "external_nodal_force"}
 
 _PATH = {"type": "string", "description": "structural file, inside an allowed folder"}
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": 500, "description": "page size, default 50"}
@@ -47,7 +54,8 @@ def _operation(name, summary, effect, properties, required):
 _OPERATIONS = (
     _operation("formats", "Supported file formats, what can be done with each, and CAD backend availability",
                "read", {}, []),
-    _operation("summary", "Identify a structural file and count its contents and diagnostics", "read",
+    _operation("summary", "Identify a structural file and count its contents and diagnostics "
+               "(.inp: only what is written in the deck itself)", "read",
                {"path": _PATH}, ["path"]),
     _operation("entities", "Page through nodes, elements, materials, sections, supports, loads or structures",
                "read",
@@ -70,11 +78,14 @@ _GUIDE = (
     "files.diagnostics shows problems. Nothing is written. SESAM, CalculiX and SAT numbers are as written "
     "(SESAM header units are returned as header_units); GeniE XML lengths (positions, offsets, section "
     "dimensions, thicknesses) are converted to metres, material values are as written. Reading is lenient: "
-    "check 'valid' and the diagnostics before trusting counts. .inp decks give counts only; decks with "
-    "*INCLUDE or INPUT= are refused, as are decks that generate, copy, move or place nodes or elements "
-    "(*NGEN, *ELGEN, *SYSTEM, *PART, *PARAMETER and the like). An FRD whose result datasets come from "
+    "check 'valid' and the diagnostics before trusting counts. .inp decks give counts only, of the node and "
+    "element lines written in the file and in the coordinates as written; other_keywords lists what else "
+    "the deck holds. Decks with *INCLUDE, INPUT=, *RESTART READ or *IMPORT are refused, as are decks "
+    "that generate, copy, move or place nodes or elements (*NGEN, *ELGEN, *SYSTEM, *PART, *PARAMETER "
+    "and the like), also when the keyword is shortened. An FRD whose decoded result datasets come from "
     "more than one step, increment or time, or repeat a kind, has no node listing; files.summary lists "
-    "its result_frames. Files over 256 MiB are refused. CAD B-rep files (STEP, IGES, BREP) are not read here."
+    "its result_frames and result_blocks. external_nodal_force includes applied loads. Files over "
+    "256 MiB are refused. CAD B-rep files (STEP, IGES, BREP) are not read here."
 )
 
 
@@ -162,42 +173,59 @@ def _diagnostic(item):
     return _plain(made)
 
 
-def _frd_datasets(path):
-    """``(datasets per result field, frames)``; the reader merges datasets by node.
+def _digits(text):
+    text = text.strip()
+    return int(text) if text.isdigit() else None
 
-    A frame is one step, increment and time of the file (``1PSTEP`` and ``100C``).
+
+def _frd_time(header, number):
+    """``(value, analysis type, step number)`` of a ``100C`` record, by its columns."""
+
+    try:
+        value = float(header[12:24].replace("D", "E"))
+    except ValueError:
+        value = None
+    if value is None or not isfinite(value):
+        # Not decoded: the block is a frame of its own, never joined with another.
+        return None, _digits(header[56:58]), f"line {number}"
+    return value, _digits(header[56:58]), _digits(header[58:63])
+
+
+def _frd_blocks(path):
+    """``(blocks, frames)``: every result block of the file, decoded or not.
+
+    A frame is one decoded step, increment (``1PSTEP``), time, analysis type and
+    step number (``100C``); free text of the headers plays no part.
     """
 
     from .calculix.frd import _dataset_kind
 
-    found, frames = Counter(), {}
-    step = increment = value = None
-    header = ""
+    blocks, frames = [], {}
+    step = increment = None
+    value, analysis, count = None, None, None
     with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
+        for number, line in enumerate(handle, start=1):
             fields = line.split()
             if not fields:
                 continue
             if fields[0].startswith("1PSTEP"):
                 # The first number counts datasets; the last two name the frame.
-                increment, step = (int(item) if item.isdigit() else None for item in [None, None, *fields[1:]][-2:]) \
-                    if len(fields) >= 3 else (None, None)
+                increment, step = map(_digits, fields[-2:]) if len(fields) >= 3 else (None, None)
             elif fields[0].startswith("100C"):
-                text = line.rstrip("\r\n")
-                header = text[6:24] + text[36:]  # all but the node count
-                try:
-                    value = float(text[12:24])
-                except ValueError:
-                    value = None
-            elif len(fields) >= 2 and fields[0] == "-4" and (kind := _dataset_kind(fields[1])):
-                found[kind] += 1
-                frame = frames.setdefault((step, increment, header), {
+                value, analysis, count = _frd_time(line.rstrip("\r\n"), number)
+            elif fields[0] == "-4":
+                name = fields[1] if len(fields) >= 2 else ""
+                kind = _dataset_kind(name)
+                frame = frames.setdefault((step, increment, value, analysis, count), {
                     "step": step, "increment": increment, "value": value, "datasets": Counter()})
-                frame["datasets"][kind] += 1
+                if kind:
+                    kind = _FRD_LABELS.get(kind, kind)
+                    frame["datasets"][kind] += 1
+                blocks.append({"name": name[:40], "step": step, "increment": increment, "value": value,
+                               "analysis_type": analysis, "read_as": kind})
             elif fields[0] == "-3":
-                step = increment = value = None
-                header = ""
-    return dict(found), [frame | {"datasets": dict(frame["datasets"])} for frame in frames.values()]
+                step = increment = value = analysis = count = None
+    return blocks, [frame | {"datasets": dict(frame["datasets"])} for frame in frames.values()]
 
 
 def _check_inflated(path):
@@ -228,6 +256,9 @@ def _keyword_lines(handle):
         line = line.strip()
         if line.startswith("**") or not (text or line.startswith("*")):
             continue
+        if text and line.startswith("*"):  # a new keyword, not a continuation
+            yield start, text
+            start, text = 0, ""
         start = start or number
         text += line
         if not text.endswith(","):  # a trailing comma continues the keyword line
@@ -238,21 +269,44 @@ def _keyword_lines(handle):
 
 
 def _check_deck(path):
-    """Refuse decks whose counts would leave something out."""
+    """Refuse decks whose counts would leave something out; return the other keywords."""
 
+    from .calculix.inp import _abbreviates
+
+    others = {}
     with path.open("r", encoding="utf-8", errors="ignore") as handle:
+        if handle.read(1) == "\ufeff":
+            raise Refusal("INVALID_FILE", "the deck starts with a byte order mark, so the deck reader "
+                          "would miss its first line")
+        handle.seek(0)
         for number, line in _keyword_lines(handle):
-            parameters = ["".join(part.split()) for part in line.casefold().split(",")]
-            if parameters[0] == "*include" or any(part.startswith("input=") for part in parameters[1:]):
-                raise Refusal("EXTERNAL_DATA", f"line {number} refers to another file, which is not read")
-            keyword = parameters[0]
-            if keyword == "*node" and any(part.startswith("s") and part.partition("=")[2] != "r"
-                                          for part in parameters[1:]):
-                keyword = "*node, system"
-            elif keyword not in _GENERATING:
-                continue
-            raise Refusal("GENERATED_MESH", f"line {number}: {keyword.upper()} creates, moves or places "
-                          "nodes or elements, so the written lines do not describe the mesh")
+            first, *rest = line.split(",")
+            keyword = "".join(first.split()).casefold()[1:]
+            parameters = [("".join(name.split()), "".join(value.split()))
+                          for name, _, value in (part.casefold().partition("=") for part in rest)]
+            names = [name for name, value in parameters]
+            assigned = [name for name, part in zip(names, rest) if "=" in part]
+
+            def refuse(code, reason):
+                raise Refusal(code, f"line {number}: *{keyword.upper()[:60]} {reason}")
+
+            if (any(_abbreviates(keyword, full) for full in _EXTERNAL)
+                    or any(_abbreviates(name, "input") for name in assigned)
+                    or (_abbreviates(keyword, "restart") and any(_abbreviates(name, "read") for name in names))):
+                refuse("EXTERNAL_DATA", "takes data from another file or analysis, which is not read")
+            if any(_abbreviates(keyword, full) for full in _GENERATING):
+                refuse("GENERATED_MESH", "creates, moves or places nodes or elements, so the written "
+                       "lines do not describe the mesh")
+            if any(_abbreviates(keyword, full) for full in ("node", "element")):
+                # The deck reader knows only the full names.
+                if first.strip().casefold() not in ("*node", "*element"):
+                    refuse("ABBREVIATED_KEYWORD", "is shortened or spaced; write *NODE or *ELEMENT")
+                if keyword == "node" and any(name.startswith("s") and value != "r"
+                                             for name, value in parameters):
+                    refuse("GENERATED_MESH", "gives nodes in another coordinate system (SYSTEM)")
+            elif keyword:
+                others.setdefault(keyword, "*" + " ".join(first[1:].split()).upper()[:60])
+    return list(others.values())
 
 
 class _Session:
@@ -381,7 +435,7 @@ class _Session:
         if suffix == ".inp":
             from .calculix.inp import read_nodes_and_element_count, summarize_deck
 
-            _check_deck(target)
+            others = _check_deck(target)
             try:
                 read_nodes_and_element_count(target, strict=True)
             except ValueError as error:
@@ -390,16 +444,23 @@ class _Session:
             del body["kind"]  # a guess from the node positions; a cube counts as a cylinder
             if not body["node_count"]:
                 body["bbox_min"] = body["bbox_max"] = None
-            return made | {"format": "calculix-inp"} | _plain(body)
+            return made | {"format": "calculix-inp", "scope": _DECK_SCOPE} | _plain(body) | {
+                "other_keywords": _capped(others, 100)}
         if suffix in (".frd", ".dat"):
             body = self._parsed(target, suffix).summary()
             body.pop("source_files")
             body["warnings"] = _capped(body["warnings"], 20)
             for name in ("buckling_factors", "frequencies_hz"):
                 body[name] = _capped(body[name])
+            body["external_force_nodes"] = body.pop("reaction_nodes")
+            body["has_external_force_total"] = body.pop("has_reaction_total")
+            body["force_note"] = _FORCE_NOTE
             if suffix == ".frd":
-                body["result_datasets"], frames = _frd_datasets(target)
+                blocks, frames = _frd_blocks(target)
+                body["result_datasets"] = dict(Counter(item["read_as"] for item in blocks if item["read_as"]))
                 body["result_frames"] = _capped(frames)
+                body["result_blocks"] = _capped(blocks)
+                body["result_block_names"] = dict(Counter(item["name"] for item in blocks).most_common(50))
             return made | {"format": "calculix-" + suffix[1:]} | body
         if suffix == ".xml":
             document = self._parsed(target, suffix)
@@ -460,7 +521,7 @@ class _Session:
             def node(key):
                 made = {"node_id": key, "coordinates": _plain(document.coordinates[key])}
                 for name, table in (("displacement", document.displacements), ("stress", document.stresses),
-                                    ("reaction_force", document.reaction_forces)):
+                                    ("external_nodal_force", document.reaction_forces)):
                     if key in table:
                         made[name] = _plain(table[key])
                 return made
@@ -477,7 +538,10 @@ class _Session:
         if suffix not in (*_SESAM, ".frd", ".xml"):
             raise Refusal("NOT_AVAILABLE", f"records of a {suffix} file cannot be listed")
         if suffix == ".frd" and kind == "nodes":
-            datasets, frames = _frd_datasets(target)
+            blocks, frames = _frd_blocks(target)
+            datasets = dict(Counter(item["read_as"] for item in blocks if item["read_as"]))
+            # Blocks the reader skips put nothing into a node row, so they do not count here.
+            frames = [frame for frame in frames if frame["datasets"]]
             if len(frames) > 1 or max(datasets.values(), default=0) > 1:
                 raise Refusal("MULTIPLE_DATASETS", "the file holds result datasets of several frames, or several "
                               "of one kind; their node values would be merged",
