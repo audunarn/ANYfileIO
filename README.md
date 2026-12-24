@@ -184,8 +184,8 @@ python run_gui.py model.FEM
 
 ## Use from an LLM (MCP)
 
-The package registers the `files` domain for the `anymcp` host (entry point
-group `anymcp.providers`). It offers `formats`, `summary`, `entities` (paged
+The package registers the `files` domain for the `anyxmcp` host (entry point
+group `anyxmcp.providers`). It offers `formats`, `summary`, `entities` (paged
 nodes, elements, materials, sections, supports, loads, structures) and
 `diagnostics`. All operations only read.
 
