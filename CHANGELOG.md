@@ -9,7 +9,7 @@
   Decks with one line per element and no trailing comma give the same counts as before.
 - Changed result: a shortened `TYPE` parameter (`TYP=`, `T=`) on `*ELEMENT` is now
   understood, so a trailing comma after a complete element no longer joins the next one.
-- Add the `files` domain for the `anymcp` MCP host (`anyfileio.mcp_provider`):
+- Add the `files` domain for the `anyxmcp` MCP host (`anyfileio.mcp_provider`):
   format discovery, file summaries, paged records (FRD result blocks included) and
   diagnostics. Read-only.
   No new dependency.
